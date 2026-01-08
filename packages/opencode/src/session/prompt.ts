@@ -228,42 +228,121 @@ export namespace SessionPrompt {
     return
   }
 
+  /**
+   * ============================================================================
+   * Agent 核心执行循环
+   * ============================================================================
+   *
+   * 这是 OpenCode Agent 最核心的函数，负责：
+   * 1. 管理 Agent 与 LLM 的多轮对话
+   * 2. 处理工具调用和子任务执行
+   * 3. 自动进行上下文压缩
+   * 4. 协调主 Agent 和子 Agent 的交互
+   *
+   * 执行流程：
+   * 用户输入 → 消息历史分析 → 检查待处理任务 → LLM 调用 → 工具执行 → 循环
+   */
   export const loop = fn(Identifier.schema("session"), async (sessionID) => {
+    // ========================================================================
+    // 第一阶段：初始化和并发控制
+    // ========================================================================
+
+    /**
+     * start() 尝试获取该会话的执行锁
+     * - 如果会话当前没有在运行，创建 AbortController 并返回其 signal
+     * - 如果会话已经在运行，返回 undefined
+     * 这实现了单会话单执行的并发控制
+     */
     const abort = start(sessionID)
+
     if (!abort) {
+      /**
+       * 会话已在运行，不启动新循环
+       * 返回 Promise 等待原有循环完成后被 resolve
+       * 实现多个并发调用的"排队"机制
+       */
       return new Promise<MessageV2.WithParts>((resolve, reject) => {
         const callbacks = state()[sessionID].callbacks
         callbacks.push({ resolve, reject })
       })
     }
 
+    /**
+     * defer() 是清理机制，使用 TC39 Explicit Resource Management
+     * 当函数退出时自动调用 cancel(sessionID)，释放资源
+     */
     using _ = defer(() => cancel(sessionID))
 
+    // ========================================================================
+    // 第二阶段：主循环
+    // ========================================================================
+
+    /**
+     * step 计数器用于：
+     * 1. 第一步时触发标题生成和会话摘要
+     * 2. 检查是否超过 agent.maxSteps 限制
+     */
     let step = 0
+
     while (true) {
+      // 设置会话状态为 "busy"，通知 UI 显示加载状态
       SessionStatus.set(sessionID, { type: "busy" })
       log.info("loop", { step, sessionID })
+
+      // 检查中止信号（用户取消操作）
       if (abort.aborted) break
+
+      /**
+       * 获取会话消息历史，过滤已压缩的消息
+       * MessageV2.stream() - 获取消息流
+       * filterCompacted() - 移除被压缩替换的旧消息
+       */
       let msgs = await MessageV2.filterCompacted(MessageV2.stream(sessionID))
 
+      // ------------------------------------------------------------------------
+      // 2.1 消息历史扫描 - 从后向前查找关键消息
+      // ------------------------------------------------------------------------
+
+      /**
+       * lastUser: 最后一条用户消息 - 包含当前 agent 和 model 配置
+       * lastAssistant: 最后一条助手消息 - 判断是否需要继续循环
+       * lastFinished: 最后一条已完成的助手消息 - 用于上下文压缩检测
+       * tasks: 待处理任务列表 (SubtaskPart 或 CompactionPart)
+       */
       let lastUser: MessageV2.User | undefined
       let lastAssistant: MessageV2.Assistant | undefined
       let lastFinished: MessageV2.Assistant | undefined
       let tasks: (MessageV2.CompactionPart | MessageV2.SubtaskPart)[] = []
+
+      // 从最新消息向前扫描
       for (let i = msgs.length - 1; i >= 0; i--) {
         const msg = msgs[i]
         if (!lastUser && msg.info.role === "user") lastUser = msg.info as MessageV2.User
         if (!lastAssistant && msg.info.role === "assistant") lastAssistant = msg.info as MessageV2.Assistant
         if (!lastFinished && msg.info.role === "assistant" && msg.info.finish)
           lastFinished = msg.info as MessageV2.Assistant
+        // 找到用户消息和已完成的助手消息后可以提前退出
         if (lastUser && lastFinished) break
+        // 收集未完成消息中的待处理任务（子任务或压缩任务）
         const task = msg.parts.filter((part) => part.type === "compaction" || part.type === "subtask")
         if (task && !lastFinished) {
           tasks.push(...task)
         }
       }
 
+      // ------------------------------------------------------------------------
+      // 2.2 循环退出条件检查
+      // ------------------------------------------------------------------------
+
+      // 安全检查：必须有用户消息
       if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
+
+      /**
+       * 退出条件：
+       * 1. 最后的助手消息已完成 (finish 不为空)
+       * 2. 完成原因不是 "tool-calls"（需要工具调用）或 "unknown"
+       * 3. 用户消息在助手消息之前（助手已回复）
+       */
       if (
         lastAssistant?.finish &&
         !["tool-calls", "unknown"].includes(lastAssistant.finish) &&
@@ -273,7 +352,12 @@ export namespace SessionPrompt {
         break
       }
 
+      // ------------------------------------------------------------------------
+      // 2.3 步骤计数和首次处理
+      // ------------------------------------------------------------------------
+
       step++
+      // 第一步时异步生成会话标题（不阻塞主流程）
       if (step === 1)
         ensureTitle({
           session: await Session.get(sessionID),
@@ -283,23 +367,41 @@ export namespace SessionPrompt {
           history: msgs,
         })
 
+      // 获取当前使用的 AI 模型配置
       const model = await Provider.getModel(lastUser.model.providerID, lastUser.model.modelID)
+      // 从任务队列取出一个待处理任务 (LIFO)
       const task = tasks.pop()
 
-      // pending subtask
-      // TODO: centralize "invoke tool" logic
+      // ========================================================================
+      // 第三阶段：子任务处理 (SubTask) - 多 Agent 协作的核心
+      // ========================================================================
+
+      /**
+       * 子任务机制：主 Agent 通过 TaskTool 调用子 Agent
+       *
+       * 场景示例：
+       * - build Agent 调用 explore Agent 搜索代码
+       * - 主 Agent 调用 general Agent 执行并行任务
+       *
+       * 流程：
+       * 1. 创建子会话 (parentID 指向主会话)
+       * 2. 在子会话中运行子 Agent
+       * 3. 返回结果给主 Agent 继续处理
+       */
       if (task?.type === "subtask") {
         const taskTool = await TaskTool.init()
+
+        // 创建助手消息来记录子任务执行（会显示在对话历史中）
         const assistantMessage = (await Session.updateMessage({
-          id: Identifier.ascending("message"),
+          id: Identifier.ascending("message"),  // 生成递增的消息 ID
           role: "assistant",
-          parentID: lastUser.id,
+          parentID: lastUser.id,                // 关联到用户消息
           sessionID,
-          mode: task.agent,
-          agent: task.agent,
+          mode: task.agent,                     // 子 Agent 模式
+          agent: task.agent,                    // 子 Agent 名称
           path: {
-            cwd: Instance.directory,
-            root: Instance.worktree,
+            cwd: Instance.directory,            // 当前工作目录
+            root: Instance.worktree,            // 项目根目录
           },
           cost: 0,
           tokens: {
@@ -314,32 +416,38 @@ export namespace SessionPrompt {
             created: Date.now(),
           },
         })) as MessageV2.Assistant
+
+        // 创建工具调用 Part，状态设为 "running"
         let part = (await Session.updatePart({
           id: Identifier.ascending("part"),
           messageID: assistantMessage.id,
           sessionID: assistantMessage.sessionID,
           type: "tool",
-          callID: ulid(),
+          callID: ulid(),                       // 唯一调用 ID
           tool: TaskTool.id,
           state: {
             status: "running",
             input: {
-              prompt: task.prompt,
-              description: task.description,
-              subagent_type: task.agent,
-              command: task.command,
+              prompt: task.prompt,              // 子任务的 prompt
+              description: task.description,    // 子任务描述
+              subagent_type: task.agent,        // 子 Agent 类型
+              command: task.command,            // 关联命令（如有）
             },
             time: {
               start: Date.now(),
             },
           },
         })) as MessageV2.ToolPart
+
+        // 准备 TaskTool 执行参数
         const taskArgs = {
           prompt: task.prompt,
           description: task.description,
           subagent_type: task.agent,
           command: task.command,
         }
+
+        // 触发工具执行前的插件钩子
         await Plugin.trigger(
           "tool.execute.before",
           {
@@ -349,6 +457,13 @@ export namespace SessionPrompt {
           },
           { args: taskArgs },
         )
+
+        /**
+         * 执行子任务 - 这里会：
+         * 1. 创建子会话
+         * 2. 使用指定的子 Agent 处理 prompt
+         * 3. 等待子 Agent 完成并返回结果
+         */
         let executionError: Error | undefined
         const result = await taskTool
           .execute(taskArgs, {
@@ -368,10 +483,13 @@ export namespace SessionPrompt {
             },
           })
           .catch((error) => {
+            // 捕获执行错误但不中断流程
             executionError = error
             log.error("subtask execution failed", { error, agent: task.agent, description: task.description })
             return undefined
           })
+
+        // 触发工具执行后的插件钩子
         await Plugin.trigger(
           "tool.execute.after",
           {
@@ -381,9 +499,13 @@ export namespace SessionPrompt {
           },
           result,
         )
-        assistantMessage.finish = "tool-calls"
+
+        // 更新助手消息的完成状态
+        assistantMessage.finish = "tool-calls"  // 表示执行了工具调用
         assistantMessage.time.completed = Date.now()
         await Session.updateMessage(assistantMessage)
+
+        // 根据执行结果更新工具 Part 状态
         if (result && part.state.status === "running") {
           await Session.updatePart({
             ...part,
@@ -401,6 +523,7 @@ export namespace SessionPrompt {
             },
           } satisfies MessageV2.ToolPart)
         }
+        // 执行失败时更新为 error 状态
         if (!result) {
           await Session.updatePart({
             ...part,
@@ -417,9 +540,15 @@ export namespace SessionPrompt {
           } satisfies MessageV2.ToolPart)
         }
 
-        // Add synthetic user message to prevent certain reasoning models from erroring
-        // If we create assistant messages w/ out user ones following mid loop thinking signatures
-        // will be missing and it can cause errors for models like gemini for example
+        /**
+         * 添加合成用户消息
+         *
+         * 某些 AI 模型（如 Gemini）要求消息交替出现（user → assistant → user → ...）
+         * 如果连续出现两条助手消息会报错
+         *
+         * 这里插入一条"合成"用户消息来保持消息交替
+         * 提示 Agent 总结子任务输出并继续任务
+         */
         const summaryUserMsg: MessageV2.User = {
           id: Identifier.ascending("message"),
           sessionID,
@@ -437,50 +566,93 @@ export namespace SessionPrompt {
           sessionID,
           type: "text",
           text: "Summarize the task tool output above and continue with your task.",
-          synthetic: true,
+          synthetic: true,  // 标记为合成消息，不是真正的用户输入
         } satisfies MessageV2.TextPart)
 
+        // 继续下一次循环，主 Agent 会看到子任务结果并继续处理
         continue
       }
 
-      // pending compaction
+      // ========================================================================
+      // 第四阶段：压缩任务处理 (Compaction)
+      // ========================================================================
+
+      /**
+       * 上下文压缩机制：
+       * 当对话历史过长，超出模型上下文窗口时：
+       * 1. 使用 AI 总结早期对话内容
+       * 2. 用摘要替换原始消息
+       * 3. 保持最近消息完整
+       */
       if (task?.type === "compaction") {
         const result = await SessionCompaction.process({
           messages: msgs,
           parentID: lastUser.id,
           abort,
           sessionID,
-          auto: task.auto,
+          auto: task.auto,  // 是否自动触发
         })
         if (result === "stop") break
         continue
       }
 
-      // context overflow, needs compaction
+      // ========================================================================
+      // 第五阶段：自动上下文溢出检测
+      // ========================================================================
+
+      /**
+       * 检测条件：
+       * 1. 存在已完成的助手消息
+       * 2. 该消息不是摘要消息
+       * 3. token 数量接近模型限制
+       */
       if (
         lastFinished &&
         lastFinished.summary !== true &&
         (await SessionCompaction.isOverflow({ tokens: lastFinished.tokens, model }))
       ) {
+        // 自动创建压缩任务
         await SessionCompaction.create({
           sessionID,
           agent: lastUser.agent,
           model: lastUser.model,
-          auto: true,
+          auto: true,  // 标记为自动触发
         })
         continue
       }
 
-      // normal processing
+      // ========================================================================
+      // 第六阶段：正常 LLM 处理流程 - 核心！
+      // ========================================================================
+
+      /**
+       * 获取当前 Agent 配置，包括：
+       * - prompt: 系统提示词
+       * - tools: 可用工具列表
+       * - permission: 权限设置
+       * - maxSteps: 最大执行步数
+       */
       const agent = await Agent.get(lastUser.agent)
       const maxSteps = agent.maxSteps ?? Infinity
-      const isLastStep = step >= maxSteps
+      const isLastStep = step >= maxSteps  // 检查是否达到最大步数
+
+      // 插入提醒消息（如 plan Agent 的规划提醒）
       msgs = insertReminders({
         messages: msgs,
         agent,
       })
 
+      /**
+       * 创建 SessionProcessor 来处理 LLM 响应
+       *
+       * SessionProcessor 负责：
+       * 1. 处理流式响应事件（text-delta, tool-call 等）
+       * 2. 更新消息和 Part 状态
+       * 3. 记录快照和生成补丁
+       * 4. 检测 doom loop（工具重复调用）
+       */
       const processor = SessionProcessor.create({
+        // 创建新的助手消息来存储响应
         assistantMessage: (await Session.updateMessage({
           id: Identifier.ascending("message"),
           parentID: lastUser.id,
@@ -509,6 +681,16 @@ export namespace SessionPrompt {
         model,
         abort,
       })
+
+      /**
+       * 解析可用工具
+       *
+       * resolveTools() 会：
+       * 1. 合并 Agent 默认工具和用户指定工具
+       * 2. 根据权限过滤不可用的工具
+       * 3. 将工具转换为 AI SDK 格式
+       * 4. 添加 MCP 工具
+       */
       const tools = await resolveTools({
         agent,
         sessionID,
@@ -517,6 +699,7 @@ export namespace SessionPrompt {
         processor,
       })
 
+      // 第一步时触发会话摘要生成（用于 UI 预览）
       if (step === 1) {
         SessionSummary.summarize({
           sessionID: sessionID,
@@ -524,10 +707,28 @@ export namespace SessionPrompt {
         })
       }
 
+      // 克隆消息以避免修改原始数据
       const sessionMessages = clone(msgs)
 
+      // 触发消息转换插件钩子（允许插件修改消息）
       await Plugin.trigger("experimental.chat.messages.transform", {}, { messages: sessionMessages })
 
+      /**
+       * 核心：调用 LLM 处理消息
+       *
+       * processor.process() 会：
+       * 1. 调用 LLM.stream() 发送请求到 AI 模型
+       * 2. 处理流式响应事件 (text-delta, tool-call, reasoning 等)
+       * 3. 执行工具调用
+       * 4. 更新消息状态
+       * 5. 记录成本和 token 使用
+       *
+       * 参数说明：
+       * - system: 系统提示词 (环境信息 + 自定义指令)
+       * - messages: 消息历史 (转换为 AI SDK 格式)
+       * - tools: 可用工具
+       * - isLastStep 时添加 MAX_STEPS 提示，告知 Agent 必须完成
+       */
       const result = await processor.process({
         user: lastUser,
         agent,
@@ -536,11 +737,12 @@ export namespace SessionPrompt {
         system: [...(await SystemPrompt.environment()), ...(await SystemPrompt.custom())],
         messages: [
           ...MessageV2.toModelMessage(sessionMessages),
+          // 如果是最后一步，添加特殊提示
           ...(isLastStep
             ? [
                 {
                   role: "assistant" as const,
-                  content: MAX_STEPS,
+                  content: MAX_STEPS,  // "这是最后一步，必须完成任务"
                 },
               ]
             : []),
@@ -548,18 +750,33 @@ export namespace SessionPrompt {
         tools,
         model,
       })
+
+      // "stop" 表示处理完成或被中止，退出循环
       if (result === "stop") break
+      // 否则继续下一次循环（可能有更多工具要执行）
       continue
     }
+
+    // ========================================================================
+    // 第七阶段：清理和返回结果
+    // ========================================================================
+
+    // 清理过期的压缩数据
     SessionCompaction.prune({ sessionID })
+
+    // 从消息流中找到最后的助手消息并返回
     for await (const item of MessageV2.stream(sessionID)) {
-      if (item.info.role === "user") continue
+      if (item.info.role === "user") continue  // 跳过用户消息
+
+      // 通知所有排队等待的调用者（并发控制）
       const queued = state()[sessionID]?.callbacks ?? []
       for (const q of queued) {
         q.resolve(item)
       }
-      return item
+      return item  // 返回最后的助手消息
     }
+
+    // 这应该永远不会执行到
     throw new Error("Impossible")
   })
 
@@ -570,6 +787,18 @@ export namespace SessionPrompt {
     return Provider.defaultModel()
   }
 
+  /**
+   * ============================================================================
+   * 工具解析函数 - 构建 Agent 可用的工具集
+   * ============================================================================
+   *
+   * 职责：
+   * 1. 合并工具配置（Agent 默认 + 权限过滤 + 用户指定）
+   * 2. 从注册表获取工具定义
+   * 3. 转换为 AI SDK 格式
+   * 4. 添加 MCP 工具
+   * 5. 包装执行函数以支持插件钩子
+   */
   async function resolveTools(input: {
     agent: Agent.Info
     model: Provider.Model
@@ -577,13 +806,20 @@ export namespace SessionPrompt {
     tools?: Record<string, boolean>
     processor: SessionProcessor.Info
   }) {
-    using _ = log.time("resolveTools")
+    using _ = log.time("resolveTools")  // 性能日志
     const tools: Record<string, AITool> = {}
+
+    /**
+     * 合并工具配置
+     * 优先级：用户指定 > Agent 权限配置 > Agent 默认配置
+     */
     const enabledTools = pipe(
-      input.agent.tools,
-      mergeDeep(await ToolRegistry.enabled(input.agent)),
-      mergeDeep(input.tools ?? {}),
+      input.agent.tools,                                    // Agent 默认工具
+      mergeDeep(await ToolRegistry.enabled(input.agent)),   // 根据权限过滤
+      mergeDeep(input.tools ?? {}),                         // 用户覆盖
     )
+
+    // 遍历注册表中的所有工具
     for (const item of await ToolRegistry.tools(input.model.providerID, input.agent)) {
       if (Wildcard.all(item.id, enabledTools) === false) continue
       const schema = ProviderTransform.schema(input.model, z.toJSONSchema(item.parameters))
